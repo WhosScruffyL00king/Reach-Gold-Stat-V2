@@ -1,0 +1,582 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Streamer Journey — ReachConf Edition</title>
+  <meta name="description" content="Streamer Journey — budgeting roguelite for streamers. ReachConf Edition." />
+  <link rel="icon" type="image/png" href="./reachconf-mark.png">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .btn { padding: 0.5rem 0.75rem; border-radius: 0.75rem; border-width: 1px; }
+    .card { padding: 1rem; border-radius: 1rem; background-color: rgb(2 6 23); border: 1px solid rgb(30 41 59); }
+    .pill { display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.25rem 0.5rem; border-radius: 9999px; background-color: rgb(15 23 42); border: 1px solid rgb(51 65 85); font-size: 0.75rem; }
+    .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; padding: 1rem; }
+  </style>
+</head>
+<body class="min-h-screen bg-slate-950 text-slate-100">
+  <div id="root"></div>
+
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo } = React;
+
+    // ---------------- Constants ----------------
+    const MAX_LEVEL = 30;
+    const BOSS_LEVELS = new Set([6,12,18,24,30]);
+    const DIFF = { EASY: "Easy", MED: "Medium", HARD: "Hard" };
+
+    // Rewards (base). Boss gives bigger reward.
+    const REWARD_BASE = { Easy: 5, Medium: 7, Hard: 10 };
+    const BOSS_REWARD = 20;
+
+    // Crits by difficulty
+    const CRITS = { Easy: 5, Medium: 10, Hard: 15, Boss: 20 };
+
+    // ---------------- Seeded RNG ----------------
+    // mulberry32 PRNG from an integer seed; we hash a string into a 32-bit int.
+    function mulberry32(a){ return function(){ let t = a += 0x6D2B79F5; t = Math.imul(t ^ (t>>>15), t | 1); t ^= t + Math.imul(t ^ (t>>>7), t | 61); return ((t ^ (t>>>14)) >>> 0) / 4294967296; } }
+    function hashStringToInt(s){
+      let h = 2166136261 >>> 0; // FNV-1a
+      for (let i=0;i<s.length;i++){
+        h ^= s.charCodeAt(i); h = Math.imul(h, 16777619);
+      }
+      return h >>> 0;
+    }
+
+    // ---------------- Shop (stacking gear) ----------------
+    const SHOP = {
+      gearAtk: [
+        { id: "webcam", label: "Webcam", cost: 4, atk: 1 },
+        { id: "chair", label: "Gaming Chair", cost: 8, atk: 1 },
+        { id: "mic", label: "Pro Mic", cost: 12, atk: 1 },
+        { id: "pc", label: "Streaming PC", cost: 16, atk: 1 },
+      ],
+      gearDef: [
+        { id: "breaks", label: "Basic Breaks", cost: 4, def: 1 },
+        { id: "schedule", label: "Healthy Schedule", cost: 8, def: 1 },
+        { id: "gym", label: "Gym Routine", cost: 12, def: 1 },
+        { id: "coach", label: "Therapist/Coach", cost: 16, def: 1 },
+      ],
+      consumables: [
+        { id: "potion", label: "Energy Drink", cost: 4, desc: "+3 HP" },
+        { id: "shield", label: "Viral Clip (Shield)", cost: 10, desc: "Negate 1 attack" },
+        { id: "fireball", label: "Paid Promotion", cost: 14, desc: "+5 damage this turn" },
+        { id: "sleep", label: "Networking Collab (Sleep)", cost: 16, desc: "Sleep; 50% wake each turn" },
+      ],
+    };
+
+    // ---------------- Procedural Obstacles ----------------
+    function computeDoorStats(level, difficulty) {
+      const base = { Easy: { hp: 6, atk: 2 }, Medium: { hp: 8, atk: 3 }, Hard: { hp: 10, atk: 4 } }[difficulty];
+      const hp = base.hp + Math.floor((level-1) * 1.1); // gradual hp growth
+      const atk = base.atk + Math.floor((level-1) / 3); // +1 ATK every 3 levels
+      const crit = CRITS[difficulty];
+      const reward = REWARD_BASE[difficulty];
+      const nameMap = {
+        Easy: ["Bad Internet Connection","Low Viewer Count","Streaming Burnout","Failed Sponsorship"],
+        Medium: ["Trolls in Chat","Oversaturated Niche","Platform Algorithm Shift","Toxic Community Drama"],
+        Hard: ["DMCA Strike","Competing Big Streamer","Troll Brigade Raid","Platform Policy Change"],
+      };
+      const pick = nameMap[difficulty][(level-1)%nameMap[difficulty].length];
+      return { name: pick, hp, atk, crit, reward, difficulty };
+    }
+
+    function computeBossStats(level) {
+      const hp = 18 + Math.floor(level * 1.2); // L6~25, L12~32, ..., L30~54
+      const atk = 7 + Math.floor(level / 6);   // bumps each boss tier
+      const crit = CRITS.Boss;
+      const reward = BOSS_REWARD;
+      return { name: "The Algorithm", hp, atk, crit, boss: true, reward };
+    }
+
+    // ---------------- Scoring ----------------
+    function scoreForDoor(level, difficulty, tookDamage) {
+      const base = { Easy: 100, Medium: 200, Hard: 350 }[difficulty] || 0;
+      const depth = level * 10;
+      const clean = tookDamage ? 0 : 50;
+      return base + depth + clean;
+    }
+    function scoreForBoss(level, tookDamage) {
+      const base = 600;
+      const depth = level * 20;
+      const clean = tookDamage ? 0 : 100;
+      return base + depth + clean;
+    }
+
+    const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+
+    function App() {
+      const [playerName, setPlayerName] = useState("");
+      const [level, setLevel] = useState(1);
+      const [hp, setHp] = useState(10);
+      const [credits, setCredits] = useState(20);
+      const [atkBase] = useState(1);
+      const [atkBonus, setAtkBonus] = useState(0);
+      const [defBonus, setDefBonus] = useState(0);
+      const totalATK = atkBase + atkBonus;
+      const totalDEF = defBonus;
+      const [inv, setInv] = useState({ potion: 0, shield: 0, fireball: 0, sleep: 0 });
+      const [owned, setOwned] = useState({
+        webcam: 0, chair: 0, mic: 0, pc: 0,
+        breaks: 0, schedule: 0, gym: 0, coach: 0
+      });
+      const [status, setStatus] = useState("shopping"); // shopping | fighting | congrats | result
+      const [log, setLog] = useState([]);
+      const [enemy, setEnemy] = useState(null);
+      const [enemyHP, setEnemyHP] = useState(0);
+      const [sleeping, setSleeping] = useState(false);
+      const [turn, setTurn] = useState(1);
+      const [score, setScore] = useState(0);
+      const [tookDamageThisDoor, setTookDamageThisDoor] = useState(false);
+      const [helpOpen, setHelpOpen] = useState(false);
+
+      // Seeded RNG controls
+      const [useSeed, setUseSeed] = useState(false);
+      const [seedText, setSeedText] = useState("");
+      const [rng, setRng] = useState(()=>Math.random);
+      useEffect(()=>{
+        if (useSeed && seedText) {
+          const seedInt = hashStringToInt(seedText);
+          const gen = mulberry32(seedInt);
+          setRng(()=>gen);
+        } else {
+          setRng(()=>Math.random);
+        }
+      }, [useSeed, seedText]);
+
+      const rand = () => rng();
+
+      const appendLog = (s) => setLog(prev => [...prev, s]);
+
+      // ---------- Shop actions ----------
+      const buyItem = (item) => {
+        if (credits < item.cost) return;
+        setCredits(c => c - item.cost);
+        if (item.atk) { setAtkBonus(b => b + item.atk); }
+        if (item.def) { setDefBonus(b => b + item.def); }
+        if (item.id in owned) setOwned(o => ({ ...o, [item.id]: o[item.id] + 1 }));
+      };
+      const buyConsumable = (id, cost) => {
+        if (credits < cost) return;
+        setCredits(c => c - cost);
+        setInv(inv => ({ ...inv, [id]: inv[id] + 1 }));
+      };
+      const drinkPotionInShop = () => {
+        if (inv.potion <= 0) return;
+        setInv(i => ({ ...i, potion: i.potion - 1 }));
+        setHp(h => clamp(h + 3, 0, 10));
+        appendLog("You drink an Energy Drink in the shop (+3 HP).");
+      };
+
+      // ---------- Door choice ----------
+      const openDoor = (difficulty) => {
+        setTurn(1);
+        setSleeping(false);
+        setTookDamageThisDoor(false);
+        setStatus("fighting");
+        if (BOSS_LEVELS.has(level)) {
+          const b = computeBossStats(level);
+          setEnemy(b);
+          setEnemyHP(b.hp);
+          appendLog(`Level ${level}: Final Boss — ${b.name} (HP ${b.hp}).`);
+        } else {
+          const d = computeDoorStats(level, difficulty);
+          setEnemy(d);
+          setEnemyHP(d.hp);
+          appendLog(`Level ${level}: ${d.name} (${d.difficulty}) — HP ${d.hp}, ATK ${d.atk}.`);
+        }
+      };
+
+      // ---------- Combat ----------
+      const enemySwing = (baseAtk, critPct) => {
+        const crit = rand() * 100 < critPct;
+        let dmg = Math.max(0, baseAtk - totalDEF);
+        if (crit) dmg += 2;
+        return dmg;
+      };
+
+      const doRound = ({ useShield=false, useSleep=false, useFireball=false, drinkPotion=false } = {}) => {
+        if (!enemy) return;
+        const lines = [];
+        if (drinkPotion && inv.potion > 0) {
+          setInv(i => ({ ...i, potion: i.potion - 1 }));
+          setHp(h => clamp(h + 3, 0, 10));
+          lines.push("You drink an Energy Drink (+3 HP).");
+        }
+        let shieldActive = false;
+        if (useSleep && inv.sleep > 0) {
+          setInv(i => ({ ...i, sleep: i.sleep - 1 }));
+          setSleeping(true);
+          lines.push("You use Networking Collab — the obstacle falls asleep.");
+        }
+        if (useShield && inv.shield > 0) {
+          setInv(i => ({ ...i, shield: i.shield - 1 }));
+          shieldActive = true;
+          lines.push("You use Viral Clip — the next incoming hit is negated.");
+        }
+        let extra = 0;
+        if (useFireball && inv.fireball > 0) {
+          setInv(i => ({ ...i, fireball: i.fireball - 1 }));
+          extra = 5;
+          lines.push("Paid Promotion burns for +5 damage!");
+        }
+        const dealt = totalATK + extra;
+        let newHP = Math.max(0, enemyHP - dealt);
+        setEnemyHP(newHP);
+        lines.push(`You deal ${dealt} damage. Enemy HP → ${newHP}.`);
+
+        // Enemy turn
+        let taken = 0;
+        if (newHP > 0) {
+          if (enemy.boss) {
+            const below30 = newHP <= Math.ceil(enemy.hp * 0.3);
+            const swings = below30 ? 2 : 1;
+            for (let i=0; i<swings; i++) {
+              if (sleeping) {
+                lines.push("Boss is asleep and skips its attack.");
+                const wakes = rand() < 0.5;
+                setSleeping(!wakes);
+                lines.push(wakes ? "Boss wakes up." : "Boss stays asleep.");
+                break;
+              }
+              if (shieldActive) {
+                lines.push("Your Viral Clip negates the attack!");
+                shieldActive = false;
+                continue;
+              }
+              taken += enemySwing(enemy.atk, enemy.crit);
+            }
+          } else {
+            if (sleeping) {
+              lines.push("Enemy is asleep and skips its attack.");
+              const wakes = rand() < 0.5;
+              setSleeping(!wakes);
+              lines.push(wakes ? "Enemy wakes up." : "Enemy stays asleep.");
+            } else {
+              if (shieldActive) {
+                lines.push("Your Viral Clip negates the attack!");
+                shieldActive = false;
+              } else {
+                taken = enemySwing(enemy.atk, enemy.crit);
+              }
+            }
+          }
+        }
+        if (taken > 0) {
+          setTookDamageThisDoor(true);
+          setHp(h => clamp(h - taken, 0, 10));
+          lines.push(`You take ${taken} damage.`);
+        }
+        setTurn(t => t + 1);
+        setLog(prev => [...prev, ...lines]);
+
+        // Outcome
+        setTimeout(() => {
+          const died = (hp - taken) <= 0;
+          const win = newHP <= 0;
+          if (died) {
+            setStatus("result");
+          } else if (win) {
+            const reward = enemy.reward;
+            setCredits(c => c + reward);
+            const addScore = enemy.boss
+              ? scoreForBoss(level, tookDamageThisDoor || taken>0)
+              : scoreForDoor(level, enemy.difficulty, tookDamageThisDoor || taken>0);
+            setScore(s => s + addScore);
+            setStatus("congrats");
+          }
+        }, 0);
+      };
+
+      const continueAfterCongrats = () => {
+        if (level >= MAX_LEVEL) {
+          setStatus("result");
+          return;
+        }
+        setLevel(l => l + 1);
+        setEnemy(null);
+        setEnemyHP(0);
+        setSleeping(false);
+        setTurn(1);
+        setStatus("shopping");
+      };
+
+      const restart = () => {
+        setPlayerName("");
+        setLevel(1);
+        setHp(10);
+        setCredits(20);
+        setAtkBonus(0);
+        setDefBonus(0);
+        setInv({ potion: 0, shield: 0, fireball: 0, sleep: 0 });
+        setOwned({ webcam:0, chair:0, mic:0, pc:0, breaks:0, schedule:0, gym:0, coach:0 });
+        setStatus("shopping");
+        setLog([]);
+        setEnemy(null);
+        setEnemyHP(0);
+        setSleeping(false);
+        setTurn(1);
+        setScore(0);
+      };
+
+      const EquippedPills = () => (
+        <div className="flex flex-wrap gap-2">
+          {Object.entries(owned).map(([k,v]) => v>0 && (
+            <span key={k} className="pill">{k} ×{v}</span>
+          ))}
+          {(atkBonus>0 || defBonus>0) && (
+            <span className="pill" style={{backgroundColor: 'rgb(161 98 7)', borderColor: 'rgb(234 179 8)'}}>Total +ATK {atkBonus} / +DEF {defBonus}</span>
+          )}
+        </div>
+      );
+
+      const DoorButtons = () => (
+        <div className="grid md:grid-cols-3 grid-cols-1 gap-2">
+          {["Easy","Medium","Hard"].map((d) => (
+            <button key={d}
+              onClick={() => openDoor(d)}
+              className="px-3 py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-left"
+            >
+              <div className="text-xs uppercase tracking-wide text-slate-400">{d}</div>
+              <div className="font-semibold">{computeDoorStats(level, d).name}</div>
+            </button>
+          ))}
+        </div>
+      );
+
+      const HelpModal = () => (
+        <div className="backdrop" role="dialog" aria-modal="true">
+          <div className="card max-w-2xl w-full">
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-xl font-bold text-yellow-400">How to Play</h3>
+              <button className="btn bg-slate-800 hover:bg-slate-700 border-slate-700" onClick={()=>setHelpOpen(false)}>Close</button>
+            </div>
+            <ol className="list-decimal list-inside space-y-2 text-sm">
+              <li>You start with 20 credits and 10 HP. Attack starts at 1.</li>
+              <li>Buy **gear** to increase <b>ATK</b> or <b>DEF</b>. Gear <b>stacks</b> — each purchase adds +1.</li>
+              <li>Buy **consumables**: Energy (+3 HP), Viral Clip (negate 1 hit), Paid Promotion (+5 dmg), Collab (Sleep; 50% chance to wake each round).</li>
+              <li>Pick a door each level (Easy / Medium / Hard). Every 6th level is a **Boss**.</li>
+              <li>Combat is turn-based. One consumable per turn.</li>
+              <li>Armor (DEF) can fully reduce normal hits to 0; **crits** add +2 damage.</li>
+              <li>Score is based on difficulty, level depth, and avoiding damage.</li>
+              <li>Reach the highest level you can — survive all the way to 30 to win big!</li>
+            </ol>
+            <p className="mt-3 text-xs text-slate-400">Tip: Turn on <b>Seeded RNG</b> in the header for reproducible demo runs.</p>
+          </div>
+        </div>
+      );
+
+      return (
+        <div className="max-w-6xl mx-auto p-6 space-y-6">
+          <header className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+            <div className="flex items-center gap-3">
+              <img src="./reachconf-shield.png" alt="ReachConf" className="w-12 h-12 rounded-md border border-yellow-500 bg-black object-contain"/>
+              <div>
+                <h1 className="text-2xl md:text-3xl font-extrabold">
+                  <span className="text-yellow-400">Streamer Journey</span> <span className="text-slate-300">— ReachConf Edition</span>
+                </h1>
+                <div className="text-xs text-slate-400">Budgeting roguelite mini-game</div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button onClick={()=>setHelpOpen(true)} className="btn bg-slate-800 hover:bg-slate-700 border-slate-700">How to Play</button>
+              <label className="flex items-center gap-2 text-sm bg-slate-900 border border-slate-700 rounded-xl px-3 py-2">
+                <input type="checkbox" checked={useSeed} onChange={(e)=>setUseSeed(e.target.checked)} />
+                Seeded RNG
+              </label>
+              <input value={seedText} onChange={(e)=>setSeedText(e.target.value)} placeholder="Seed…" className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-sm"/>
+              <div className="text-sm text-slate-300">Score: <b>{score}</b></div>
+            </div>
+          </header>
+
+          {helpOpen && <HelpModal/>}
+
+          <div className="grid md:grid-cols-3 gap-6">
+            <div className="space-y-4">
+              <section className="card">
+                <h3 className="font-semibold mb-2">Player</h3>
+                <input
+                  value={playerName}
+                  onChange={(e)=>setPlayerName(e.target.value)}
+                  placeholder="Your name (optional)"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700"
+                />
+                <div className="mt-3 grid grid-cols-2 gap-2 text-sm">
+                  <div className="p-3 rounded-xl bg-slate-800">HP: <b>{hp}/10</b></div>
+                  <div className="p-3 rounded-xl bg-slate-800">Credits: <b>{credits}</b></div>
+                  <div className="p-3 rounded-xl bg-slate-800">Attack: <b>{1 + Object.values(owned).slice(0,4).reduce((a,b)=>a+b,0)}</b></div>
+                  <div className="p-3 rounded-xl bg-slate-800">Defense: <b>{Object.values(owned).slice(4).reduce((a,b)=>a+b,0)}</b></div>
+                </div>
+                <div className="mt-2">
+                  <div className="text-xs text-slate-400 mb-1">Equipped</div>
+                  <div className="flex flex-wrap gap-2">
+                    {Object.entries(owned).map(([k,v]) => v>0 && (
+                      <span key={k} className="pill">{k} ×{v}</span>
+                    ))}
+                  </div>
+                </div>
+              </section>
+
+              {status === "shopping" && (
+                <section className="card space-y-4">
+                  <h3 className="font-semibold">Shop</h3>
+                  <div>
+                    <div className="text-sm mb-1 font-medium">Attack Gear (stacks)</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {SHOP.gearAtk.map(g => (
+                        <button key={g.id} onClick={()=>buyItem(g)}
+                          className="btn bg-slate-800 hover:bg-slate-700 border-slate-700 text-left"
+                        >
+                          <div className="font-semibold">{g.label}</div>
+                          <div className="text-xs">Cost {g.cost} • +{g.atk} ATK • Owned {owned[g.id]||0}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-sm mb-1 font-medium">Defense (stacks)</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {SHOP.gearDef.map(s => (
+                        <button key={s.id} onClick={()=>buyItem(s)}
+                          className="btn bg-slate-800 hover:bg-slate-700 border-slate-700 text-left"
+                        >
+                          <div className="font-semibold">{s.label}</div>
+                          <div className="text-xs">Cost {s.cost} • −{s.def} dmg • Owned {owned[s.id]||0}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-sm mb-1 font-medium">Consumables</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {SHOP.consumables.map(c => (
+                        <button key={c.id} onClick={()=>buyConsumable(c.id, c.cost)}
+                          className="btn bg-slate-800 hover:bg-slate-700 border-slate-700 text-left"
+                        >
+                          <div className="font-semibold">{c.label}</div>
+                          <div className="text-xs">Cost {c.cost} • {c.desc} • Have {inv[c.id]}</div>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mt-2 flex gap-2">
+                      <button onClick={()=>drinkPotionInShop()}
+                        className={`btn ${inv.potion>0 ? 'bg-yellow-600 hover:bg-yellow-500 border-yellow-500' : 'bg-slate-700 border-slate-700 cursor-not-allowed'}`}
+                        disabled={inv.potion===0}
+                      >Drink Energy (+3 HP)</button>
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              <section className="card space-y-3">
+                <button onClick={restart} className="btn w-full bg-slate-800 hover:bg-slate-700 border-slate-700">Restart Run</button>
+              </section>
+            </div>
+
+            <div className="md:col-span-2 space-y-4">
+              <section className="card">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold">Level {level}{BOSS_LEVELS.has(level) ? " — Boss Check" : ""}</h3>
+                  <div className="text-xs text-slate-400">Turn {turn}</div>
+                </div>
+
+                {status === "shopping" && (
+                  <div className="mt-3">
+                    {BOSS_LEVELS.has(level) ? (
+                      <div className="space-y-2">
+                        <p className="text-slate-300 text-sm">Boss ahead! Prepare, then face <b>The Algorithm</b>.</p>
+                        <button
+                          onClick={()=>openDoor("Hard")}
+                          className="btn bg-rose-700 hover:bg-rose-600 border-rose-600"
+                        >Fight Boss</button>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <p className="text-slate-300 text-sm">Choose a door:</p>
+                        <DoorButtons/>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {status === "fighting" && enemy && (
+                  <div className="mt-3 space-y-3">
+                    <div className="grid grid-cols-2 gap-3 text-sm">
+                      <div className="p-3 rounded-xl bg-slate-800">
+                        <div className="text-xs text-slate-400">Enemy</div>
+                        <div className="font-semibold">{enemy.name}{enemy.boss ? " (Boss)" : ""}</div>
+                        <div>HP: {enemyHP}</div>
+                        <div>ATK: {enemy.atk} • Crit {enemy.crit}%</div>
+                      </div>
+                      <div className="p-3 rounded-xl bg-slate-800">
+                        <div className="text-xs text-slate-400">You</div>
+                        <div>HP: {hp}/10</div>
+                        <div>ATK {1 + Object.values(owned).slice(0,4).reduce((a,b)=>a+b,0)} • DEF {Object.values(owned).slice(4).reduce((a,b)=>a+b,0)}</div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button onClick={()=>doRound()} className="btn bg-emerald-600 hover:bg-emerald-500 border-emerald-600">Attack</button>
+                      <button onClick={()=>doRound({ drinkPotion:true })} disabled={inv.potion===0} className={`btn ${inv.potion? 'bg-yellow-600 hover:bg-yellow-500 border-yellow-500': 'bg-slate-700 border-slate-700 cursor-not-allowed'}`}>Drink (+3 HP)</button>
+                      <button onClick={()=>doRound({ useShield:true })} disabled={inv.shield===0} className={`btn ${inv.shield? 'bg-indigo-700 hover:bg-indigo-600 border-indigo-600': 'bg-slate-700 border-slate-700 cursor-not-allowed'}`}>Viral Clip (negate)</button>
+                      <button onClick={()=>doRound({ useFireball:true })} disabled={inv.fireball===0} className={`btn ${inv.fireball? 'bg-orange-700 hover:bg-orange-600 border-orange-600': 'bg-slate-700 border-slate-700 cursor-not-allowed'}`}>Paid Promotion (+5)</button>
+                      <button onClick={()=>doRound({ useSleep:true })} disabled={inv.sleep===0} className={`btn ${inv.sleep? 'bg-fuchsia-700 hover:bg-fuchsia-600 border-fuchsia-600': 'bg-slate-700 border-slate-700 cursor-not-allowed'}`}>Collab (Sleep)</button>
+                    </div>
+                  </div>
+                )}
+
+                {status === "congrats" && enemy && (
+                  <div className="mt-4 space-y-3">
+                    <h4 className="text-lg font-semibold text-yellow-400">Level {level} Complete!</h4>
+                    <p className="text-slate-300 text-sm">Rewards:</p>
+                    <ul className="list-disc list-inside text-sm text-slate-200">
+                      <li>Credits: +{enemy.reward}</li>
+                      <li>Score gained: +{enemy.boss ? scoreForBoss(level, tookDamageThisDoor) : scoreForDoor(level, enemy.difficulty, tookDamageThisDoor)}</li>
+                    </ul>
+                    <div className="flex gap-2">
+                      <button onClick={continueAfterCongrats} className="btn bg-emerald-600 hover:bg-emerald-500 border-emerald-600">Continue</button>
+                    </div>
+                  </div>
+                )}
+
+                {status === "result" && (
+                  <div className="mt-4 space-y-3">
+                    <h4 className="text-lg font-semibold">{hp > 0 ? "Run Complete" : "You burned out…"}</h4>
+                    <p className="text-slate-300 text-sm">Final Score: <b>{score}</b></p>
+                    <button onClick={restart} className="btn bg-slate-800 hover:bg-slate-700 border-slate-700">Play Again</button>
+                  </div>
+                )}
+              </section>
+
+              <section className="card">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="font-semibold">Log</h3>
+                  <img src="./reachconf-mark.png" className="w-8 h-8 rounded-md border border-yellow-500 bg-black object-contain" alt="ReachConf mark"/>
+                </div>
+                <div className="h-72 overflow-auto space-y-2 text-sm pr-2">
+                  {log.map((l, i) => (
+                    <div key={i} className="p-2 rounded-xl bg-slate-800/70 border border-slate-700">{l}</div>
+                  ))}
+                  {log.length === 0 && <div className="text-slate-400 text-sm">Your story will appear here.</div>}
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <footer className="text-xs text-slate-400 pt-4 flex items-center gap-2">
+            <img src="./reachconf-mark.png" className="w-4 h-4 rounded-sm border border-yellow-500 bg-black object-contain" alt="ReachConf mark small"/>
+            <span>ReachConf Edition • Matthew 5:14–16</span>
+          </footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+  </script>
+</body>
+</html>
